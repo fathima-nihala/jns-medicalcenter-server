@@ -5,6 +5,7 @@ import helmet from 'helmet';
 import jwt from 'jsonwebtoken';
 import { rateLimit } from 'express-rate-limit';
 import { randomUUID } from 'node:crypto';
+import openapi from './openapi.js';
 import { q, one, all, initDb, seedAdmin, verifyPassword, hashPassword, notify } from './db.js';
 
 if (!process.env.JWT_SECRET) throw new Error('JWT_SECRET must be set in .env');
@@ -17,6 +18,13 @@ const origins = (process.env.CORS_ORIGIN || '').split(',').map(s => s.trim()).fi
 
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json({ limit: '50kb' }));
+
+// ---- Swagger UI (try the API in the browser) ----
+app.get('/api-docs.json', (_req, res) => res.json(openapi('/')));
+app.get('/api-docs', (_req, res) => res.type('html').send(`<!doctype html><html><head><meta charset="utf-8"><title>JNS API · Swagger</title>
+<link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css"></head><body><div id="ui"></div>
+<script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
+<script>SwaggerUIBundle({ url: '/api-docs.json', dom_id: '#ui', persistAuthorization: true });</script></body></html>`));
 
 // ---- realtime (Server-Sent Events) ----
 const adminClients = new Set(), siteClients = new Set();
@@ -90,7 +98,7 @@ pub.post('/enquiries', wrap(async (req, res) => {
 app.use('/api', pub);
 
 /* ---------------- Admin auth ---------------- */
-const sign = () => jwt.sign({ admin: true }, process.env.JWT_SECRET, { expiresIn: '12h', jwtid: randomUUID() });
+const sign = () => jwt.sign({ admin: true }, process.env.JWT_SECRET, { expiresIn: '24h', jwtid: randomUUID() });
 const revoked = new Map();   // jti -> expiry (ms); tokens invalidated by logout
 setInterval(() => { const n = Date.now(); for (const [k, v] of revoked) if (v < n) revoked.delete(k); }, 60 * 60 * 1000).unref();
 const verifyToken = t => { const d = jwt.verify(t, process.env.JWT_SECRET); if (revoked.has(d.jti)) throw new Error('revoked'); return d; };
@@ -172,6 +180,12 @@ admin.get('/dashboard', wrap(async (req, res) => {
     all(`SELECT ${CAT} AS category, COUNT(*)::int total FROM enquiries GROUP BY 1 ORDER BY 2 DESC`),
     all(`SELECT id, name, phone, email, type, ${CAT} AS category, status, created_at FROM enquiries ORDER BY id DESC LIMIT 10`)]);
   res.json({ stats, trend, breakdown, breakdownTotal: breakdown.reduce((a, b) => a + b.total, 0), recent });
+}));
+
+// session validation: 200 while the token is valid, 401 once expired / logged out
+admin.get('/me', wrap(async (req, res) => {
+  const a = await one('SELECT email FROM admin WHERE id = 1');
+  res.json({ authenticated: true, email: a.email, expiresAt: new Date(req.admin.exp * 1000).toISOString() });
 }));
 
 admin.post('/logout', (req, res) => {
@@ -274,6 +288,8 @@ admin.post('/notifications/read-all', wrap(async (_req, res) => { await q('UPDAT
 admin.post('/notifications/:id/read', wrap(async (req, res) => { await q('UPDATE notifications SET is_read=true WHERE id=$1', [req.params.id]); res.json({ ok: true }); }));
 admin.delete('/notifications', wrap(async (_req, res) => { await q('DELETE FROM notifications'); res.json({ ok: true }); }));
 
+// admin panel may be hosted on another origin (e.g. Vercel): allow it, incl. the OPTIONS preflight
+app.use('/admin-api', cors({ origin: origins.length ? origins : true, methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'], allowedHeaders: ['Content-Type', 'Authorization'], maxAge: 86400 }));
 app.use('/admin-api', admin);
 app.use('/admin-api', (_req, res) => res.status(404).json({ error: 'Not found' }));
 app.use((err, _req, res, _next) => { console.error(err); res.status(500).json({ error: 'Server error' }); });
