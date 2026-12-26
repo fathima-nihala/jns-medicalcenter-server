@@ -25,7 +25,17 @@ export default (serverUrl) => ({
         phone: { type: 'string' }, email: { type: 'string' }, message: { type: 'string' } },
         description: 'At least one of phone / email is required.' },
       PatientInput: { type: 'object', required: ['name', 'phone'], properties: {
-        name: { type: 'string' }, phone: { type: 'string' }, email: { type: 'string' }, address: { type: 'string' }, notes: { type: 'string' } } },
+        name: { type: 'string' }, phone: { type: 'string' }, email: { type: 'string' }, address: { type: 'string' }, notes: { type: 'string' },
+        dob: { type: 'string', format: 'date', description: 'Required on create' }, gender: { type: 'string', enum: ['Male', 'Female', 'Other'], description: 'Required on create' },
+        bloodGroup: { type: 'string', enum: ['O+', 'A+', 'B+', 'AB+', 'O-', 'A-', 'B-', 'AB-'] },
+        recordType: { type: 'string', enum: ['appointment', 'contact', 'home_care', 'other'], description: 'Required on create; also creates a linked enquiry of this type' },
+        department: { type: 'string', description: 'Required on create' }, doctor: { type: 'string', description: 'Required on create' },
+        preferredAt: { type: 'string', example: '2026-12-26T11:30', description: 'Required on create (IST)' }, chiefComplaint: { type: 'string', description: 'Required on create' },
+        bloodPressure: { type: 'string' }, pulse: { type: 'string' }, temperature: { type: 'string' }, weight: { type: 'string' },
+        allergies: { type: 'string' }, medicalHistory: { type: 'string' },
+        emergencyName: { type: 'string', description: 'Required on create' }, emergencyPhone: { type: 'string', description: 'Required on create' },
+        relationship: { type: 'string', enum: ['Parent / Guardian', 'Spouse', 'Sibling', 'Other'] },
+        paymentType: { type: 'string', enum: ['Self-pay', 'Private insurance', 'Government scheme'] }, sendConfirmation: { type: 'boolean' } } },
     },
   },
   paths: {

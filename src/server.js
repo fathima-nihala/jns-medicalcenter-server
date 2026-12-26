@@ -139,7 +139,7 @@ admin.get('/search', wrap(async (req, res) => {
   const [reviews, enquiries, patients] = await Promise.all([
     all('SELECT * FROM reviews WHERE name ILIKE $1 OR text ILIKE $1 ORDER BY id DESC LIMIT 50', [l]),
     all(`SELECT *, ${CAT} AS category FROM enquiries WHERE name ILIKE $1 OR phone ILIKE $1 OR email ILIKE $1 OR subject ILIKE $1 OR message ILIKE $1 OR department ILIKE $1 OR enquiry_type ILIKE $1 ORDER BY id DESC LIMIT 50`, [l]),
-    all('SELECT * FROM patients WHERE name ILIKE $1 OR phone ILIKE $1 OR email ILIKE $1 OR address ILIKE $1 OR notes ILIKE $1 ORDER BY id DESC LIMIT 50', [l])]);
+    all(`SELECT ${PATIENT_COLS} FROM patients p WHERE p.name ILIKE $1 OR p.phone ILIKE $1 OR p.email ILIKE $1 OR p.address ILIKE $1 OR p.notes ILIKE $1 OR ${PUID} ILIKE $1 ORDER BY p.id DESC LIMIT 50`, [l])]);
   res.json({ reviews, enquiries, patients });
 }));
 
@@ -256,33 +256,88 @@ admin.post('/enquiries/mark-read', wrap(async (req, res) => {
 admin.delete('/enquiries/:id', wrap(async (req, res) => { await q('DELETE FROM enquiries WHERE id=$1', [req.params.id]); res.json({ ok: true }); }));
 
 // Patients
+// Patient ID / UHID (JNS-<year>-<0000 id>) and age are derived, never stored, so they are always consistent.
+const TZ = 'Asia/Kolkata';
+const PUID = `('JNS-' || to_char(p.created_at AT TIME ZONE '${TZ}', 'YYYY') || '-' || lpad(p.id::text, 4, '0'))`;
+const PATIENT_COLS = `p.*, ${PUID} AS patient_uid,
+  CASE WHEN p.dob IS NOT NULL THEN date_part('year', age(p.dob))::int END AS age,
+  to_char(p.preferred_at AT TIME ZONE '${TZ}', 'YYYY-MM-DD"T"HH24:MI') AS preferred_local`;
+const BLOOD_GROUPS = ['O+', 'A+', 'B+', 'AB+', 'O-', 'A-', 'B-', 'AB-'];
+const RECORD_TYPES = ['appointment', 'contact', 'home_care', 'other'];
+const RECORD_LABEL = { appointment: 'Appointment', contact: 'Contact', home_care: 'Home Care', other: 'Other enquiry' };
+const oneOf = list => v => { const t = clean(v, 40); return t === '' || list.includes(t) ? t : undefined; };
+const text = max => v => clean(v, max);
+const isoDate = v => { const t = clean(v, 10); return t === '' ? null : /^\d{4}-\d{2}-\d{2}$/.test(t) && !isNaN(Date.parse(t)) && Date.parse(t) <= Date.now() ? t : undefined; };
+const isoDateTime = v => { const t = clean(v, 25); return t === '' ? null : /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(t) && !isNaN(Date.parse(t)) ? t.slice(0, 16).replace(' ', 'T') : undefined; };
+// body key -> [column, cleaner, label]; a cleaner returns undefined for an invalid value
+const PATIENT_FIELDS = {
+  name: ['name', text(100), 'Full name'], phone: ['phone', text(30), 'Phone number'], email: ['email', text(150), 'Email'],
+  address: ['address', text(300), 'Address'], notes: ['notes', text(3000), 'Notes'],
+  dob: ['dob', isoDate, 'Date of birth'], gender: ['gender', oneOf(['Male', 'Female', 'Other']), 'Gender'],
+  bloodGroup: ['blood_group', oneOf(BLOOD_GROUPS), 'Blood group'], recordType: ['record_type', oneOf(RECORD_TYPES), 'Record type'],
+  department: ['department', text(100), 'Department'], doctor: ['doctor', text(100), 'Consulting doctor'],
+  preferredAt: ['preferred_at', isoDateTime, 'Preferred date & time'], chiefComplaint: ['chief_complaint', text(3000), 'Chief complaint'],
+  bloodPressure: ['blood_pressure', text(30), 'Blood pressure'], pulse: ['pulse', text(30), 'Pulse rate'],
+  temperature: ['temperature', text(30), 'Temperature'], weight: ['weight', text(30), 'Weight'],
+  allergies: ['allergies', text(500), 'Allergies'], medicalHistory: ['medical_history', text(3000), 'Medical history'],
+  emergencyName: ['emergency_name', text(100), 'Emergency contact name'], emergencyPhone: ['emergency_phone', text(30), 'Emergency contact phone'],
+  relationship: ['relationship', oneOf(['Parent / Guardian', 'Spouse', 'Sibling', 'Other']), 'Relationship'],
+  paymentType: ['payment_type', oneOf(['Self-pay', 'Private insurance', 'Government scheme']), 'Payment type'],
+  sendConfirmation: ['send_confirmation', v => v === true || v === 'true' || v === 'on', 'Send confirmation'],
+};
+const CREATE_REQUIRED = ['name', 'phone', 'dob', 'gender', 'recordType', 'department', 'doctor', 'preferredAt', 'chiefComplaint', 'emergencyName', 'emergencyPhone'];
+// Reads only the keys present in the body (so partial updates keep other columns); returns { vals, error }
+function readPatient(b, { create }) {
+  const vals = {};
+  for (const [key, [col, fn, label]] of Object.entries(PATIENT_FIELDS)) {
+    if (!(key in b)) continue;
+    const v = fn(b[key]);
+    if (v === undefined) return { error: `Invalid ${label.toLowerCase()}` };
+    vals[col] = v;
+  }
+  if (vals.email && !emailOk(vals.email)) return { error: 'Invalid email' };
+  const missing = (create ? CREATE_REQUIRED : ['name', 'phone'].filter(k => k in b)).filter(k => { const v = vals[PATIENT_FIELDS[k][0]]; return v === undefined || v === null || v === ''; });
+  if (missing.length) return { error: `${missing.map(k => PATIENT_FIELDS[k][2]).join(', ')} ${missing.length > 1 ? 'are' : 'is'} required` };
+  return { vals };
+}
+const patientSql = (col, i) => col === 'preferred_at' ? `($${i}::timestamp AT TIME ZONE '${TZ}')` : `$${i}`;
+const dupPhone = (e, res) => e.code === '23505' && !!res.status(409).json({ error: 'A patient with this phone already exists' });
+
 admin.get('/patients', wrap(async (req, res) => {
   const s = `%${clean(req.query.q, 80)}%`;
-  res.json(await all(`SELECT p.*, (SELECT COUNT(*) FROM enquiries e WHERE e.patient_id=p.id)::int enquiries
-    FROM patients p WHERE name ILIKE $1 OR phone ILIKE $1 OR email ILIKE $1 ORDER BY id DESC`, [s]));
+  res.json(await all(`SELECT ${PATIENT_COLS}, (SELECT COUNT(*) FROM enquiries e WHERE e.patient_id=p.id)::int enquiries
+    FROM patients p WHERE p.name ILIKE $1 OR p.phone ILIKE $1 OR p.email ILIKE $1 OR p.department ILIKE $1 OR p.doctor ILIKE $1
+      OR ${PUID} ILIKE $1 ORDER BY p.id DESC`, [s]));
 }));
 admin.get('/patients/:id', wrap(async (req, res) => {
-  const p = await one('SELECT * FROM patients WHERE id=$1', [req.params.id]);
+  const p = await one(`SELECT ${PATIENT_COLS} FROM patients p WHERE p.id=$1`, [req.params.id]);
   if (!p) return res.status(404).json({ error: 'Not found' });
   res.json({ ...p, enquiries: await all(`SELECT *, ${CAT} AS category FROM enquiries WHERE patient_id=$1 ORDER BY id DESC`, [p.id]) });
 }));
+// "Add New Patient Record": stores the full intake and a linked enquiry of the chosen record type, so it also shows in that list
 admin.post('/patients', wrap(async (req, res) => {
-  const b = req.body, name = clean(b.name, 100), phone = clean(b.phone, 30);
-  if (!name || !phone) return res.status(400).json({ error: 'Name and phone are required' });
+  const { vals, error } = readPatient(req.body, { create: true });
+  if (error) return res.status(400).json({ error });
+  const cols = Object.keys(vals);
   try {
-    const r = await one('INSERT INTO patients (name,email,phone,address,notes) VALUES ($1,$2,$3,$4,$5) RETURNING id',
-      [name, clean(b.email, 150), phone, clean(b.address, 300), clean(b.notes, 3000)]);
-    res.status(201).json({ ok: true, id: r.id });
-  } catch (e) { if (e.code === '23505') return res.status(409).json({ error: 'A patient with this phone already exists' }); throw e; }
+    const r = await one(`INSERT INTO patients (${cols.join(',')}) VALUES (${cols.map((c, i) => patientSql(c, i + 1)).join(',')}) RETURNING id`, cols.map(c => vals[c]));
+    const type = vals.record_type || 'other';
+    await q(`INSERT INTO enquiries (type,name,email,phone,department,enquiry_type,subject,message,patient_id,status)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'read')`,
+      [type, vals.name, vals.email || '', vals.phone, vals.department || '', RECORD_LABEL[type], 'Patient record', vals.chief_complaint || '', r.id]);
+    const p = await one(`SELECT ${PUID} AS patient_uid FROM patients p WHERE p.id=$1`, [r.id]);
+    res.status(201).json({ ok: true, id: r.id, patient_uid: p.patient_uid });
+  } catch (e) { if (dupPhone(e, res)) return; throw e; }
 }));
 admin.put('/patients/:id', wrap(async (req, res) => {
-  const b = req.body, name = clean(b.name, 100), phone = clean(b.phone, 30);
-  if (!name || !phone) return res.status(400).json({ error: 'Name and phone are required' });
+  const { vals, error } = readPatient(req.body, { create: false });
+  if (error) return res.status(400).json({ error });
+  const cols = Object.keys(vals);
+  if (!cols.length) return res.status(400).json({ error: 'Nothing to update' });
   try {
-    await q('UPDATE patients SET name=$1,email=$2,phone=$3,address=$4,notes=$5 WHERE id=$6',
-      [name, clean(b.email, 150), phone, clean(b.address, 300), clean(b.notes, 3000), req.params.id]);
+    await q(`UPDATE patients SET ${cols.map((c, i) => `${c}=${patientSql(c, i + 1)}`).join(',')} WHERE id=$${cols.length + 1}`, [...cols.map(c => vals[c]), req.params.id]);
     res.json({ ok: true });
-  } catch (e) { if (e.code === '23505') return res.status(409).json({ error: 'A patient with this phone already exists' }); throw e; }
+  } catch (e) { if (dupPhone(e, res)) return; throw e; }
 }));
 admin.delete('/patients/:id', wrap(async (req, res) => { await q('DELETE FROM patients WHERE id=$1', [req.params.id]); res.json({ ok: true }); }));
 

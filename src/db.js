@@ -1,6 +1,8 @@
 import pg from 'pg';
 import crypto from 'node:crypto';
 
+// DATE columns (patients.dob) are returned as plain 'YYYY-MM-DD' strings, not JS Dates shifted by the server time zone
+pg.types.setTypeParser(1082, v => v);
 export const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: { rejectUnauthorized: false },
@@ -49,6 +51,29 @@ CREATE TABLE IF NOT EXISTS notifications (
   created_at TIMESTAMPTZ DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS enquiries_created_idx ON enquiries (created_at DESC);
+`);
+  // Patient intake record (admin "Add New Patient Record"): extra columns, safe to run on every start
+  await q(`
+ALTER TABLE patients
+  ADD COLUMN IF NOT EXISTS dob DATE,
+  ADD COLUMN IF NOT EXISTS gender TEXT,
+  ADD COLUMN IF NOT EXISTS blood_group TEXT,
+  ADD COLUMN IF NOT EXISTS record_type TEXT,
+  ADD COLUMN IF NOT EXISTS department TEXT,
+  ADD COLUMN IF NOT EXISTS doctor TEXT,
+  ADD COLUMN IF NOT EXISTS preferred_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS chief_complaint TEXT,
+  ADD COLUMN IF NOT EXISTS blood_pressure TEXT,
+  ADD COLUMN IF NOT EXISTS pulse TEXT,
+  ADD COLUMN IF NOT EXISTS temperature TEXT,
+  ADD COLUMN IF NOT EXISTS weight TEXT,
+  ADD COLUMN IF NOT EXISTS allergies TEXT,
+  ADD COLUMN IF NOT EXISTS medical_history TEXT,
+  ADD COLUMN IF NOT EXISTS emergency_name TEXT,
+  ADD COLUMN IF NOT EXISTS emergency_phone TEXT,
+  ADD COLUMN IF NOT EXISTS relationship TEXT,
+  ADD COLUMN IF NOT EXISTS payment_type TEXT,
+  ADD COLUMN IF NOT EXISTS send_confirmation BOOLEAN NOT NULL DEFAULT false;
 `);
   // Supabase exposes public tables through its REST API; the backend uses the DB directly, so lock that down.
   for (const t of ['admin', 'reviews', 'patients', 'enquiries', 'notifications'])
