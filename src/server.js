@@ -16,6 +16,8 @@ const app = express();
 const PORT = process.env.PORT || 4000;
 const origins = (process.env.CORS_ORIGIN || '').split(',').map(s => s.trim()).filter(Boolean);
 
+// Running behind a reverse proxy / Cloudflare tunnel: trust its X-Forwarded-For so rate limiting sees the real client IP
+app.set('trust proxy', 1);
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json({ limit: '50kb' }));
 
@@ -154,15 +156,17 @@ admin.post('/change-password', wrap(async (req, res) => {
 // Category of an enquiry = the "Enquiry Type" chosen on the form; popup / home-care forms have none.
 const CAT = `(CASE WHEN COALESCE(enquiry_type,'')<>'' THEN enquiry_type WHEN type='home_care' THEN 'Home care' WHEN type='other' THEN 'Other enquiry' ELSE 'Contact popup' END)`;
 
+// Home care = saved as home_care, OR chosen on a form as department "Home Care" / enquiry type "Home visit arrangement" (older rows were stored as contact)
+const HOME = `(type='home_care' OR lower(department)='home care' OR lower(enquiry_type)='home visit arrangement')`;
 const getStats = () => one(`SELECT
     (SELECT COUNT(*) FROM reviews)::int "totalReviews",
     (SELECT COUNT(*) FROM enquiries)::int "formSubmissions",
     ((SELECT COUNT(*) FROM enquiries WHERE created_at >= date_trunc('day', now() AT TIME ZONE $1) AT TIME ZONE $1)
    + (SELECT COUNT(*) FROM reviews   WHERE created_at >= date_trunc('day', now() AT TIME ZONE $1) AT TIME ZONE $1))::int "receivedToday",
-    (SELECT COUNT(*) FROM enquiries WHERE type='contact')::int "contactEnquiries",
-    (SELECT COUNT(*) FROM enquiries WHERE type='home_care')::int "homeCareEnquiries",
+    (SELECT COUNT(*) FROM enquiries WHERE type NOT IN ('appointment','home_care') AND NOT ${HOME})::int "contactEnquiries",
+    (SELECT COUNT(*) FROM enquiries WHERE ${HOME})::int "homeCareEnquiries",
     (SELECT COUNT(*) FROM enquiries WHERE lower(enquiry_type)='home visit arrangement')::int "homeVisitEnquiries",
-    (SELECT COUNT(*) FROM enquiries WHERE type='appointment')::int "appointmentEnquiries",
+    (SELECT COUNT(*) FROM enquiries WHERE type='appointment' AND NOT ${HOME})::int "appointmentEnquiries",
     (SELECT COUNT(*) FROM patients)::int "patients",
     (SELECT COUNT(*) FROM notifications WHERE NOT is_read)::int "unreadNotifications"`, [process.env.TZ_NAME || 'Asia/Kolkata']);
 admin.get('/stats', wrap(async (_req, res) => res.json(await getStats())));
